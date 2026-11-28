@@ -23,9 +23,10 @@ try {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   let apiResponse = { videoDetails: { videoId: 'TESTVID1234', title: 'Test / Video: 360' }, streamingData: { formats: [] } };
+  let mediaStatus = 200;
   const playerRequests = [];
   await page.route('https://media.example.test/video.mp4', route => route.fulfill({
-    status: 200,
+    status: mediaStatus,
     headers: {
       'access-control-allow-origin': '*',
       'content-length': String(media.length),
@@ -118,6 +119,14 @@ try {
   assert.match(saved.href, /^blob:/);
   assert.equal(await page.locator('.wblock-tc-download-button').textContent(), '\u2713');
   console.log('PASS: the 360p pill saves the progressive MP4 with a safe filename');
+
+  await page.waitForTimeout(3000);
+  mediaStatus = 403;
+  await page.evaluate(() => document.querySelector('.wblock-tc-download-button').click());
+  await page.waitForFunction(() => document.querySelector('.wblock-tc-download-button')?.textContent === '!', null, { timeout: 5000 });
+  const notice = await page.locator('.wblock-tc-download-notice').textContent();
+  assert.match(notice, /Download failed: HTTP 403/);
+  console.log('PASS: a failed fetch shows the error and keeps the toolbar visible');
 
   assert.deepEqual(errors, []);
 } finally {

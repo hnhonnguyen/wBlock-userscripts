@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Tube Cleaner Plus
 // @namespace    com.skula.wblock
-// @version      0.4.6
+// @version      0.4.7
 // @description  Gives YouTube Safari-native controls, chapters, subtitles, SponsorBlock, picture-in-picture, background playback, quality selection (including Shorts), audio-track selection, audio-only mode, a saved default playback speed, auto-next, and previous/next video buttons.
 // @description:de  Bietet YouTube native Safari-Steuerelemente, Kapitel, Untertitel, SponsorBlock, Bild-in-Bild, Hintergrundwiedergabe, Qualitätsauswahl und einen Nur-Audio-Modus.
 // @description:es  Añade a YouTube controles nativos de Safari, capítulos, subtítulos, SponsorBlock, imagen en imagen, reproducción en segundo plano, selección de calidad y modo de solo audio.
@@ -74,7 +74,7 @@
     // ------------------------------------------------------------------
 
     var LOG_PREFIX = '[Tube Cleaner]';
-    var SCRIPT_VERSION = '0.4.6';
+    var SCRIPT_VERSION = '0.4.7';
     var STORAGE_AUDIO = 'wblock.tubeCleaner.audioOnly';
     var STORAGE_AUDIO_TRACK = 'wblock.tubeCleaner.audioLanguage';
     var STORAGE_QUALITY = 'wblock.tubeCleaner.quality';
@@ -5648,10 +5648,13 @@
             'X-YouTube-Client-Version': '1.62.27'
         };
         if (visitorData) headers['X-Goog-Visitor-Id'] = visitorData;
+        var controller = typeof AbortController === 'function' ? new AbortController() : null;
+        var timer = controller ? setTimeout(function () { controller.abort(); }, 10000) : null;
         fetch('/youtubei/v1/player?key=' + encodeURIComponent(apiKey) + '&prettyPrint=false', {
             method: 'POST',
             credentials: 'same-origin',
             headers: headers,
+            signal: controller ? controller.signal : undefined,
             body: JSON.stringify({
                 context: { client: client },
                 videoId: videoId,
@@ -5659,11 +5662,13 @@
                 racyCheckOk: true
             })
         }).then(function (res) {
+            if (timer !== null) { clearTimeout(timer); timer = null; }
             if (!res.ok) throw new Error('HTTP ' + res.status);
             return res.json();
         }).then(function (response) {
             callback(progressiveDownloadFormat(response), response);
         }, function (error) {
+            if (timer !== null) { clearTimeout(timer); timer = null; }
             if (debug) warn('download source lookup failed', error);
             callback(null, null);
         });
@@ -5682,65 +5687,93 @@
         setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
     }
 
-    function startProgressiveDownload(button, format, response, setState, deliver) {
+    function showDownloadNotice(text, actionUrl) {
+        if (!document.body) return;
+        var previous = document.querySelectorAll('.wblock-tc-download-notice');
+        for (var i = 0; i < previous.length; i++) previous[i].remove();
+        var notice = document.createElement('div');
+        notice.className = 'wblock-tc-download-notice';
+        notice.style.cssText = 'position:fixed;left:50%;bottom:calc(96px + env(safe-area-inset-bottom, 0px));' +
+            'transform:translateX(-50%);z-index:2147483647;max-width:calc(100vw - 24px);padding:8px 12px;' +
+            'border-radius:8px;background:rgba(20,20,22,.96);color:#fff;font:13px/1.35 -apple-system,system-ui,sans-serif;' +
+            'box-shadow:0 4px 18px rgba(0,0,0,.5);text-align:center;pointer-events:none;' +
+            'display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap';
+        var label = document.createElement('span');
+        label.textContent = String(text).slice(0, 160);
+        notice.appendChild(label);
+        if (actionUrl) {
+            var open = document.createElement('button');
+            open.type = 'button';
+            open.textContent = 'Open';
+            open.style.cssText = 'padding:6px 10px;border:0;border-radius:6px;background:#4fc3f7;' +
+                'color:#000;font:inherit;font-weight:600;pointer-events:auto;cursor:pointer';
+            open.addEventListener('click', function (event) {
+                event.stopPropagation();
+                try { window.open(actionUrl, '_blank', 'noopener'); } catch (e) { /* ignore */ }
+                if (notice.parentNode) notice.remove();
+            });
+            notice.appendChild(open);
+        }
+        document.body.appendChild(notice);
+        setTimeout(function () { if (notice.parentNode) notice.remove(); }, 12000);
+    }
+
+    function startProgressiveDownload(button, format, response, setState, deliver, onError) {
         if (button._wblockDownload) {
             var running = button._wblockDownload;
             running.aborted = true;
-            if (running.controller) {
-                try { running.controller.abort(); } catch (e) { /* ignore */ }
+            if (running.xhr) {
+                try { running.xhr.abort(); } catch (e) { /* ignore */ }
             }
+            if (button._wblockDownload === running) button._wblockDownload = null;
+            setState('cancelled');
             return;
         }
-        var task = {
-            aborted: false,
-            controller: typeof AbortController === 'function' ? new AbortController() : null
-        };
+        var task = { aborted: false, xhr: null };
         button._wblockDownload = task;
         var url = String(format.url || '');
         if (url.indexOf('//') === 0) url = 'https:' + url;
-        var mime = String(format.mimeType || 'video/mp4').split(';')[0] || 'video/mp4';
         var filename = downloadFileName(response);
-        setState('downloading', 0, 0);
-        fetch(url, {
-            credentials: 'omit',
-            signal: task.controller ? task.controller.signal : undefined
-        }).then(function (res) {
-            if (!res.ok) throw new Error('HTTP ' + res.status);
-            var total = Number(res.headers.get('content-length')) || 0;
-            if (!res.body || typeof res.body.getReader !== 'function') {
-                return res.blob().then(function (blob) {
-                    if (task.aborted) return;
-                    deliver(blob, filename);
-                });
-            }
-            var reader = res.body.getReader();
-            var chunks = [];
-            var received = 0;
-            function pump() {
-                return reader.read().then(function (result) {
-                    if (task.aborted) {
-                        try { reader.cancel(); } catch (e) { /* ignore */ }
-                        return;
-                    }
-                    if (result.done) {
-                        var blob = new Blob(chunks, { type: mime });
-                        chunks = [];
-                        deliver(blob, filename);
-                        return;
-                    }
-                    chunks.push(result.value);
-                    received += result.value.byteLength;
-                    setState('downloading', received, total);
-                    return pump();
-                });
-            }
-            return pump();
-        }).catch(function (error) {
-            setState(task.aborted ? 'cancelled' : 'failed');
-            if (!task.aborted) warn('download failed', error);
-        }).then(function () {
+        function finish(blob) {
             if (button._wblockDownload === task) button._wblockDownload = null;
-        });
+            if (task.aborted) return;
+            deliver(blob, filename);
+        }
+        function fail(error) {
+            if (button._wblockDownload === task) button._wblockDownload = null;
+            if (task.aborted) return;
+            if (onError) onError(error);
+            else warn('download failed', error);
+            setState('failed');
+        }
+        setState('downloading', 0, 0);
+        var xhr = new XMLHttpRequest();
+        task.xhr = xhr;
+        xhr.open('GET', url, true);
+        xhr.responseType = 'blob';
+        xhr.onprogress = function (event) {
+            if (task.aborted) return;
+            setState('downloading', event.loaded, event.lengthComputable ? event.total : 0);
+        };
+        xhr.onload = function () {
+            if (task.aborted) return;
+            if (xhr.status < 200 || xhr.status >= 300) {
+                var httpError = new Error('HTTP ' + xhr.status);
+                httpError.status = xhr.status;
+                fail(httpError);
+                return;
+            }
+            var blob = xhr.response;
+            if (!blob || !blob.size) {
+                fail(new Error('Empty response'));
+                return;
+            }
+            finish(blob);
+        };
+        xhr.onerror = function () { fail(new Error('Network error')); };
+        xhr.onabort = function () { if (!task.aborted) fail(new Error('Network error')); };
+        xhr.ontimeout = function () { fail(new Error('Timeout')); };
+        xhr.send();
     }
 
     function buildToolbar(player, video) {
@@ -6349,6 +6382,7 @@
         var downloadLookupPending = false;
         var downloadLookupNext = 0;
         var downloadCancelled = false;
+        var downloadFailureDetail = '';
         downloadBtn._wblockDownloadState = 'idle';
 
         function clearPendingDownload() {
@@ -6376,11 +6410,19 @@
         }
 
         function setDownloadState(state, received, total) {
-            var wasActive = downloadBtn._wblockDownloadState === 'downloading' ||
+            var wasActive = downloadBtn._wblockDownloadState === 'preparing' ||
+                downloadBtn._wblockDownloadState === 'downloading' ||
                 downloadBtn._wblockDownloadState === 'ready';
             downloadBtn._wblockDownloadState = state;
             clearTimeout(downloadResetTimer);
             downloadResetTimer = null;
+            if (state === 'preparing') {
+                downloadBtn.textContent = '\u2193\u2026';
+                downloadBtn.title = 'Preparing 360p MP4';
+                downloadBtn.setAttribute('aria-label', 'Preparing download');
+                downloadBtn.style.color = '#4fc3f7';
+                return;
+            }
             if (state === 'downloading') {
                 downloadBtn.textContent = total > 0
                     ? '\u2193' + Math.min(99, Math.floor(received / total * 100)) + '%'
@@ -6404,8 +6446,8 @@
                 downloadBtn.setAttribute('aria-label', 'Download saved');
             } else if (state === 'failed') {
                 downloadBtn.textContent = '!';
-                downloadBtn.title = 'Download failed';
-                downloadBtn.setAttribute('aria-label', 'Download failed');
+                downloadBtn.title = downloadFailureDetail ? 'Download failed: ' + downloadFailureDetail : 'Download failed';
+                downloadBtn.setAttribute('aria-label', downloadBtn.title);
             } else {
                 downloadBtn.textContent = '\u2193360';
                 downloadBtn.title = state === 'cancelled' ? 'Download cancelled' : 'Download 360p MP4';
@@ -6417,13 +6459,15 @@
                     setDownloadState('idle');
                 }, 2500);
             }
-            if (wasActive && state !== 'downloading' && state !== 'ready' && scheduleDownloadToolbarHide) {
+            if (wasActive && state !== 'preparing' && state !== 'downloading' && state !== 'ready' &&
+                scheduleDownloadToolbarHide) {
                 scheduleDownloadToolbarHide();
             }
         }
 
         function refreshDownloadVisibility() {
-            var active = downloadBtn._wblockDownloadState === 'downloading' ||
+            var active = downloadBtn._wblockDownloadState === 'preparing' ||
+                downloadBtn._wblockDownloadState === 'downloading' ||
                 downloadBtn._wblockDownloadState === 'ready';
             downloadBtn.style.display = downloadFormat || active || pendingDownload ? '' : 'none';
             if (downloadFormat && downloadBtn._wblockDownloadState === 'idle') {
@@ -6470,11 +6514,59 @@
             refreshDownloadVisibility();
         }
 
+        function handleDownloadError(error) {
+            var message = error && error.status ? 'HTTP ' + error.status :
+                (error && error.message ? error.message : 'Unknown error');
+            downloadFailureDetail = message;
+            downloadBtn.title = 'Download failed: ' + message;
+            downloadBtn.setAttribute('aria-label', 'Download failed: ' + message);
+            var fallbackUrl = downloadFormat && downloadFormat.url ? downloadFormat.url : null;
+            showDownloadNotice('Download failed: ' + message, fallbackUrl);
+            warn('download failed', message);
+        }
+
+        function beginDownload() {
+            if (downloadCancelled) return;
+            var videoId = youtubeVideoIdentity(player);
+            if (videoId && videoId !== downloadVideoId) {
+                downloadVideoId = videoId;
+                downloadFormat = null;
+                downloadResponse = null;
+            }
+            if (!downloadVideoId && videoId) downloadVideoId = videoId;
+            downloadFailureDetail = '';
+            var apiKey = youtubeConfigValue('INNERTUBE_API_KEY');
+            function start() {
+                if (downloadCancelled) return;
+                if (!downloadFormat) {
+                    handleDownloadError(new Error('No 360p source'));
+                    setDownloadState('failed');
+                    return;
+                }
+                startProgressiveDownload(downloadBtn, downloadFormat, downloadResponse,
+                    setDownloadState, deliverDownload, handleDownloadError);
+            }
+            if (!videoId || !apiKey) { start(); return; }
+            downloadLookupFor = videoId;
+            downloadLookupPending = true;
+            setDownloadState('preparing');
+            requestProgressiveDownloadSource(videoId, function (format, response) {
+                downloadLookupPending = false;
+                if (downloadCancelled) return;
+                if (format) {
+                    downloadFormat = format;
+                    downloadResponse = response;
+                }
+                start();
+            });
+        }
+
         downloadBtn.addEventListener('click', function (e) {
             e.preventDefault();
             e.stopPropagation();
             if (downloadBtn._wblockDownload) {
-                startProgressiveDownload(downloadBtn, downloadFormat, downloadResponse, setDownloadState, deliverDownload);
+                startProgressiveDownload(downloadBtn, downloadFormat, downloadResponse,
+                    setDownloadState, deliverDownload, handleDownloadError);
                 return;
             }
             if (downloadBtn._wblockDownloadState === 'ready' && pendingDownload) {
@@ -6484,9 +6576,8 @@
                 setDownloadState('done');
                 return;
             }
-            if (!downloadFormat) updateDownloadBtn();
-            if (!downloadFormat) return;
-            startProgressiveDownload(downloadBtn, downloadFormat, downloadResponse, setDownloadState, deliverDownload);
+            if (downloadBtn._wblockDownloadState === 'preparing') return;
+            beginDownload();
         });
         registerCleanup(function () {
             clearTimeout(downloadResetTimer);
@@ -6494,8 +6585,8 @@
             downloadCancelled = true;
             if (downloadBtn._wblockDownload) {
                 downloadBtn._wblockDownload.aborted = true;
-                if (downloadBtn._wblockDownload.controller) {
-                    try { downloadBtn._wblockDownload.controller.abort(); } catch (e) { /* ignore */ }
+                if (downloadBtn._wblockDownload.xhr) {
+                    try { downloadBtn._wblockDownload.xhr.abort(); } catch (e) { /* ignore */ }
                 }
             }
         });
@@ -6607,6 +6698,7 @@
         function toolbarInteractionActive() {
             return toolbarPointers.size > 0 || nativeControlHover || video.seeking ||
                 video.webkitCurrentPlaybackTargetIsWireless ||
+                downloadBtn._wblockDownloadState === 'preparing' ||
                 downloadBtn._wblockDownloadState === 'downloading' ||
                 downloadBtn._wblockDownloadState === 'ready';
         }
