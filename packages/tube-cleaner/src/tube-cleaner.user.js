@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Tube Cleaner Plus
 // @namespace    com.skula.wblock
-// @version      0.4.5
+// @version      0.4.6
 // @description  Gives YouTube Safari-native controls, chapters, subtitles, SponsorBlock, picture-in-picture, background playback, quality selection (including Shorts), audio-track selection, audio-only mode, a saved default playback speed, auto-next, and previous/next video buttons.
 // @description:de  Bietet YouTube native Safari-Steuerelemente, Kapitel, Untertitel, SponsorBlock, Bild-in-Bild, Hintergrundwiedergabe, Qualitätsauswahl und einen Nur-Audio-Modus.
 // @description:es  Añade a YouTube controles nativos de Safari, capítulos, subtítulos, SponsorBlock, imagen en imagen, reproducción en segundo plano, selección de calidad y modo de solo audio.
@@ -74,7 +74,7 @@
     // ------------------------------------------------------------------
 
     var LOG_PREFIX = '[Tube Cleaner]';
-    var SCRIPT_VERSION = '0.4.5';
+    var SCRIPT_VERSION = '0.4.6';
     var STORAGE_AUDIO = 'wblock.tubeCleaner.audioOnly';
     var STORAGE_AUDIO_TRACK = 'wblock.tubeCleaner.audioLanguage';
     var STORAGE_QUALITY = 'wblock.tubeCleaner.quality';
@@ -3114,6 +3114,7 @@
             toolbar: true,
             playbackSpeed: true,
             autoNext: true,
+            download: true,
             hideShorts: false
         };
         var injected = typeof __wblockTubeCleanerFeatures === 'object' ? __wblockTubeCleanerFeatures : null;
@@ -5573,6 +5574,175 @@
         });
     }
 
+    function playerResponseForDownload(player) {
+        var videoId = youtubeVideoIdentity(player);
+        if (!videoId) return null;
+        var sources = [];
+        try {
+            if (player && typeof player.getPlayerResponse === 'function') {
+                sources.push(player.getPlayerResponse());
+            }
+        } catch (e) { /* ignore */ }
+        try { sources.push(window.ytInitialPlayerResponse); } catch (e) { /* ignore */ }
+        for (var i = 0; i < sources.length; i++) {
+            var response = sources[i];
+            if (!response || !response.streamingData) continue;
+            var owner = chapterSourceVideoId(response);
+            if (owner && owner !== videoId) continue;
+            return response;
+        }
+        return null;
+    }
+
+    // Only progressive formats carry audio and video in one file. Adaptive-only
+    // responses hide the pill instead of producing a silent video download.
+    function progressiveDownloadFormat(response) {
+        var formats = response && response.streamingData && response.streamingData.formats;
+        if (!formats || !formats.length) return null;
+        for (var i = 0; i < formats.length; i++) {
+            var format = formats[i];
+            if (!format || !format.url || !/^video\/mp4/i.test(format.mimeType || '')) continue;
+            if (String(format.itag) === '18' || /360p/i.test(format.qualityLabel || '')) return format;
+        }
+        return null;
+    }
+
+    function downloadFileName(response) {
+        var title = '';
+        try { title = response.videoDetails.title || ''; } catch (e) { /* ignore */ }
+        if (!title) {
+            try { title = String(document.title || '').replace(/\s*-\s*YouTube\s*$/, ''); } catch (e) { /* ignore */ }
+        }
+        title = String(title).replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+        return (title || 'YouTube video') + ' (360p).mp4';
+    }
+
+    function formatDownloadBytes(bytes) {
+        if (!isFinite(bytes) || bytes <= 0) return '0 MB';
+        if (bytes >= 1048576) return Math.round(bytes / 1048576) + ' MB';
+        return Math.max(1, Math.round(bytes / 1024)) + ' KB';
+    }
+
+    // MWEB is SABR-only and leaves signatureCipher instead of a URL. The VR
+    // client still returns a direct progressive itag 18 URL for public videos;
+    // if that lookup fails the download pill stays hidden.
+    function requestProgressiveDownloadSource(videoId, callback) {
+        var apiKey = youtubeConfigValue('INNERTUBE_API_KEY');
+        var visitorData = youtubeConfigValue('VISITOR_DATA');
+        if (!apiKey || !videoId) { callback(null, null); return; }
+        var client = {
+            clientName: 'ANDROID_VR',
+            clientVersion: '1.62.27',
+            deviceMake: 'Oculus',
+            deviceModel: 'Quest 3',
+            osName: 'Android',
+            osVersion: '12',
+            androidSdkVersion: 32,
+            hl: 'en',
+            gl: 'US'
+        };
+        if (visitorData) client.visitorData = visitorData;
+        var headers = {
+            'content-type': 'application/json',
+            'X-YouTube-Client-Name': '28',
+            'X-YouTube-Client-Version': '1.62.27'
+        };
+        if (visitorData) headers['X-Goog-Visitor-Id'] = visitorData;
+        fetch('/youtubei/v1/player?key=' + encodeURIComponent(apiKey) + '&prettyPrint=false', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: headers,
+            body: JSON.stringify({
+                context: { client: client },
+                videoId: videoId,
+                contentCheckOk: true,
+                racyCheckOk: true
+            })
+        }).then(function (res) {
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            return res.json();
+        }).then(function (response) {
+            callback(progressiveDownloadFormat(response), response);
+        }, function (error) {
+            if (debug) warn('download source lookup failed', error);
+            callback(null, null);
+        });
+    }
+
+    function saveBlobToFile(blob, filename) {
+        var url = URL.createObjectURL(blob);
+        var link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        link.rel = 'noopener';
+        link.style.display = 'none';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+    }
+
+    function startProgressiveDownload(button, format, response, setState, deliver) {
+        if (button._wblockDownload) {
+            var running = button._wblockDownload;
+            running.aborted = true;
+            if (running.controller) {
+                try { running.controller.abort(); } catch (e) { /* ignore */ }
+            }
+            return;
+        }
+        var task = {
+            aborted: false,
+            controller: typeof AbortController === 'function' ? new AbortController() : null
+        };
+        button._wblockDownload = task;
+        var url = String(format.url || '');
+        if (url.indexOf('//') === 0) url = 'https:' + url;
+        var mime = String(format.mimeType || 'video/mp4').split(';')[0] || 'video/mp4';
+        var filename = downloadFileName(response);
+        setState('downloading', 0, 0);
+        fetch(url, {
+            credentials: 'omit',
+            signal: task.controller ? task.controller.signal : undefined
+        }).then(function (res) {
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            var total = Number(res.headers.get('content-length')) || 0;
+            if (!res.body || typeof res.body.getReader !== 'function') {
+                return res.blob().then(function (blob) {
+                    if (task.aborted) return;
+                    deliver(blob, filename);
+                });
+            }
+            var reader = res.body.getReader();
+            var chunks = [];
+            var received = 0;
+            function pump() {
+                return reader.read().then(function (result) {
+                    if (task.aborted) {
+                        try { reader.cancel(); } catch (e) { /* ignore */ }
+                        return;
+                    }
+                    if (result.done) {
+                        var blob = new Blob(chunks, { type: mime });
+                        chunks = [];
+                        deliver(blob, filename);
+                        return;
+                    }
+                    chunks.push(result.value);
+                    received += result.value.byteLength;
+                    setState('downloading', received, total);
+                    return pump();
+                });
+            }
+            return pump();
+        }).catch(function (error) {
+            setState(task.aborted ? 'cancelled' : 'failed');
+            if (!task.aborted) warn('download failed', error);
+        }).then(function () {
+            if (button._wblockDownload === task) button._wblockDownload = null;
+        });
+    }
+
     function buildToolbar(player, video) {
         var existing = player.querySelector('.wblock-tc-toolbar');
         if (existing) {
@@ -5794,6 +5964,7 @@
             updateQualityBtn();
             updateLiveBtn();
             updateAudioTrackBtn();
+            updateDownloadBtn();
             if (!IS_IOS) updateTheaterBtn();
         }, 2000);
         registerCleanup(function () {
@@ -6159,6 +6330,178 @@
         playbackRow.appendChild(prevBtn);
         playbackRow.appendChild(nextBtn);
 
+        // Progressive 360p download. YouTube only exposes a muxed URL for some
+        // clients/videos; hide the pill otherwise rather than saving a silent
+        // stream. A second tap cancels while the fetch is running.
+        var downloadBtn = document.createElement('button');
+        downloadBtn.className = 'wblock-tc-download-button';
+        downloadBtn.type = 'button';
+        downloadBtn.style.cssText = btnStyle;
+        if (IS_IOS) downloadBtn.style.padding = '8px 7px';
+        var downloadFormat = null;
+        var downloadResponse = null;
+        var downloadResetTimer = null;
+        var pendingDownload = null;
+        var pendingSaveTimer = null;
+        var scheduleDownloadToolbarHide = null;
+        var downloadVideoId = youtubeVideoIdentity(player);
+        var downloadLookupFor = '';
+        var downloadLookupPending = false;
+        var downloadLookupNext = 0;
+        var downloadCancelled = false;
+        downloadBtn._wblockDownloadState = 'idle';
+
+        function clearPendingDownload() {
+            clearTimeout(pendingSaveTimer);
+            pendingSaveTimer = null;
+            pendingDownload = null;
+        }
+
+        function deliverDownload(blob, filename) {
+            clearPendingDownload();
+            if (!IS_IOS) {
+                saveBlobToFile(blob, filename);
+                setDownloadState('done');
+                return;
+            }
+            // Safari ignores a programmatic blob download outside a user
+            // gesture. Keep the file ready for the next tap instead.
+            pendingDownload = { blob: blob, filename: filename };
+            setDownloadState('ready');
+            pendingSaveTimer = setTimeout(function () {
+                pendingSaveTimer = null;
+                pendingDownload = null;
+                if (downloadBtn._wblockDownloadState === 'ready') setDownloadState('idle');
+            }, 120000);
+        }
+
+        function setDownloadState(state, received, total) {
+            var wasActive = downloadBtn._wblockDownloadState === 'downloading' ||
+                downloadBtn._wblockDownloadState === 'ready';
+            downloadBtn._wblockDownloadState = state;
+            clearTimeout(downloadResetTimer);
+            downloadResetTimer = null;
+            if (state === 'downloading') {
+                downloadBtn.textContent = total > 0
+                    ? '\u2193' + Math.min(99, Math.floor(received / total * 100)) + '%'
+                    : (received > 0 ? '\u2193' + formatDownloadBytes(received) : '\u2193\u2026');
+                downloadBtn.title = 'Downloading 360p MP4 (tap to cancel)';
+                downloadBtn.setAttribute('aria-label', 'Cancel download');
+                downloadBtn.style.color = '#4fc3f7';
+                return;
+            }
+            if (state === 'ready') {
+                downloadBtn.textContent = 'Save';
+                downloadBtn.title = 'Tap to save to Files';
+                downloadBtn.setAttribute('aria-label', 'Save downloaded video');
+                downloadBtn.style.color = '#00d400';
+                return;
+            }
+            downloadBtn.style.color = state === 'failed' ? '#ff6b6b' : '#fff';
+            if (state === 'done') {
+                downloadBtn.textContent = '\u2713';
+                downloadBtn.title = 'Download saved to Files';
+                downloadBtn.setAttribute('aria-label', 'Download saved');
+            } else if (state === 'failed') {
+                downloadBtn.textContent = '!';
+                downloadBtn.title = 'Download failed';
+                downloadBtn.setAttribute('aria-label', 'Download failed');
+            } else {
+                downloadBtn.textContent = '\u2193360';
+                downloadBtn.title = state === 'cancelled' ? 'Download cancelled' : 'Download 360p MP4';
+                downloadBtn.setAttribute('aria-label', 'Download 360p MP4');
+            }
+            if (state !== 'idle') {
+                downloadResetTimer = setTimeout(function () {
+                    downloadResetTimer = null;
+                    setDownloadState('idle');
+                }, 2500);
+            }
+            if (wasActive && state !== 'downloading' && state !== 'ready' && scheduleDownloadToolbarHide) {
+                scheduleDownloadToolbarHide();
+            }
+        }
+
+        function refreshDownloadVisibility() {
+            var active = downloadBtn._wblockDownloadState === 'downloading' ||
+                downloadBtn._wblockDownloadState === 'ready';
+            downloadBtn.style.display = downloadFormat || active || pendingDownload ? '' : 'none';
+            if (downloadFormat && downloadBtn._wblockDownloadState === 'idle') {
+                setDownloadState('idle');
+            }
+        }
+
+        function updateDownloadBtn() {
+            var videoId = youtubeVideoIdentity(player);
+            if (videoId && downloadVideoId && videoId !== downloadVideoId) {
+                downloadVideoId = videoId;
+                downloadFormat = null;
+                downloadResponse = null;
+                downloadLookupFor = '';
+                downloadLookupPending = false;
+                downloadLookupNext = 0;
+            }
+            if (!downloadVideoId) downloadVideoId = videoId;
+            var response = playerResponseForDownload(player);
+            var format = progressiveDownloadFormat(response);
+            if (format) {
+                downloadFormat = format;
+                downloadResponse = response;
+            } else if (!downloadFormat && !downloadLookupPending && downloadVideoId &&
+                Date.now() >= downloadLookupNext && downloadLookupFor !== downloadVideoId &&
+                youtubeConfigValue('INNERTUBE_API_KEY')) {
+                var requestedId = downloadVideoId;
+                downloadLookupFor = requestedId;
+                downloadLookupPending = true;
+                requestProgressiveDownloadSource(requestedId, function (foundFormat, foundResponse) {
+                    downloadLookupPending = false;
+                    if (downloadCancelled || downloadVideoId !== requestedId ||
+                        youtubeVideoIdentity(player) !== requestedId) return;
+                    if (!foundFormat && !foundResponse) {
+                        downloadLookupFor = '';
+                        downloadLookupNext = Date.now() + 30000;
+                    } else if (foundFormat && !downloadFormat) {
+                        downloadFormat = foundFormat;
+                        downloadResponse = foundResponse;
+                    }
+                    refreshDownloadVisibility();
+                });
+            }
+            refreshDownloadVisibility();
+        }
+
+        downloadBtn.addEventListener('click', function (e) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (downloadBtn._wblockDownload) {
+                startProgressiveDownload(downloadBtn, downloadFormat, downloadResponse, setDownloadState, deliverDownload);
+                return;
+            }
+            if (downloadBtn._wblockDownloadState === 'ready' && pendingDownload) {
+                var ready = pendingDownload;
+                clearPendingDownload();
+                saveBlobToFile(ready.blob, ready.filename);
+                setDownloadState('done');
+                return;
+            }
+            if (!downloadFormat) updateDownloadBtn();
+            if (!downloadFormat) return;
+            startProgressiveDownload(downloadBtn, downloadFormat, downloadResponse, setDownloadState, deliverDownload);
+        });
+        registerCleanup(function () {
+            clearTimeout(downloadResetTimer);
+            clearPendingDownload();
+            downloadCancelled = true;
+            if (downloadBtn._wblockDownload) {
+                downloadBtn._wblockDownload.aborted = true;
+                if (downloadBtn._wblockDownload.controller) {
+                    try { downloadBtn._wblockDownload.controller.abort(); } catch (e) { /* ignore */ }
+                }
+            }
+        });
+        playbackRow.appendChild(downloadBtn);
+        updateDownloadBtn();
+
         // Auto-next pill. On by default, matching YouTube's own autoplay.
         var autoNextBtn = document.createElement('button');
         autoNextBtn.className = 'wblock-tc-autonext-button';
@@ -6263,7 +6606,9 @@
         var nativeControlHover = false;
         function toolbarInteractionActive() {
             return toolbarPointers.size > 0 || nativeControlHover || video.seeking ||
-                video.webkitCurrentPlaybackTargetIsWireless;
+                video.webkitCurrentPlaybackTargetIsWireless ||
+                downloadBtn._wblockDownloadState === 'downloading' ||
+                downloadBtn._wblockDownloadState === 'ready';
         }
         // Native controls do not expose their hit-test rectangles.
         // Treat the bottom control strip as native chrome.
@@ -6370,6 +6715,7 @@
                 if (!toolbarUserHidden && toolbarInteractionActive()) return;
                 toolbarTimer = setTimeout(hideToolbar, TOOLBAR_HIDE_DELAY);
             }
+            scheduleDownloadToolbarHide = scheduleHideToolbar;
 
             function isToolbarVisible() {
                 return toolbar.style.opacity === '1';
@@ -6529,6 +6875,7 @@
                 clearTimeout(toolbarTimer);
                 toolbarTimer = setTimeout(hideToolbar, TOOLBAR_HIDE_DELAY);
             }
+            scheduleDownloadToolbarHide = scheduleHideToolbar;
 
             // Safari's native controls stay up while the pointer is over the
             // video and reappear on any movement after idle hide. The previous
