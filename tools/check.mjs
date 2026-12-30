@@ -11,7 +11,7 @@ const forkRaw = 'https://raw.githubusercontent.com/hnhonnguyen/wBlock-userscript
 const rawFor = slug => slug === 'tube-cleaner' || slug === 'viettiny-reader' ? forkRaw : raw;
 const specs = [
   ['tube-cleaner', '0.4.7'], ['player-cleaner', '0.1.57'], ['dearrow', '0.1.5'],
-  ['viettiny-reader', '0.2.0'], ['dark-reader', '4.9.128-wblock.13']
+  ['viettiny-reader', '0.2.1'], ['dark-reader', '4.9.128-wblock.13']
 ];
 const fail = message => { throw new Error(message); };
 const metadata = text => {

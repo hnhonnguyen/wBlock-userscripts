@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         VietTiny Reader
 // @namespace    com.skula.wblock
-// @version      0.2.0
-// @description  Reads news articles aloud with the on-device VietTiny-TTS Vietnamese voice model, with speed control and iOS background playback.
-// @description:vi  Đọc báo bằng giọng nói tiếng Việt VietTiny-TTS chạy ngay trên thiết bị, chỉnh tốc độ và nghe nền trên iOS.
+// @version      0.2.1
+// @description  Reads news articles aloud with the on-device VietTiny-TTS Vietnamese voice model, with speed control, automatic on-device model caching, and iOS background playback.
+// @description:vi  Đọc báo bằng giọng nói tiếng Việt VietTiny-TTS chạy ngay trên thiết bị, tự lưu model vào bộ nhớ máy, chỉnh tốc độ và nghe nền trên iOS.
 // @author       hnhonnguyen
 // @match        http://*/*
 // @match        https://*/*
@@ -105,32 +105,45 @@
         return ASSET_CDN + rel + query;
     }
 
-    function requestBytes(url) {
+    function gmRequestBytes(url) {
         return new Promise(function (resolve, reject) {
-            if (typeof GM_xmlhttpRequest === 'function') {
-                GM_xmlhttpRequest({
-                    method: 'GET',
-                    url: url,
-                    responseType: 'arraybuffer',
-                    onload: function (response) {
-                        var status = Number(response && response.status) || 0;
-                        var body = response && response.response;
-                        if ((status >= 200 && status < 300) || (status === 0 && body)) {
-                            resolve(body);
-                        } else {
-                            reject(new Error('HTTP ' + status + ': ' + url));
-                        }
-                    },
-                    onerror: function () { reject(new Error('Không tải được: ' + url)); },
-                    ontimeout: function () { reject(new Error('Hết thời gian tải: ' + url)); }
-                });
+            if (typeof GM_xmlhttpRequest !== 'function') {
+                reject(new Error('wBlock GM_xmlhttpRequest bridge unavailable'));
                 return;
             }
-            fetch(url).then(function (response) {
+            GM_xmlhttpRequest({
+                method: 'GET',
+                url: url,
+                responseType: 'arraybuffer',
+                onload: function (response) {
+                    var status = Number(response && response.status) || 0;
+                    var body = response && response.response;
+                    if ((status >= 200 && status < 300) || (status === 0 && body)) {
+                        resolve(body);
+                    } else {
+                        reject(new Error('HTTP ' + status + ': ' + url));
+                    }
+                },
+                onerror: function () { reject(new Error('Không tải được: ' + url)); },
+                ontimeout: function () { reject(new Error('Hết thời gian tải: ' + url)); }
+            });
+        });
+    }
+
+    // Prefer the browser's network stack so Safari's shared HTTP cache can
+    // reuse jsDelivr's versioned files across sites. Fall back to wBlock's
+    // CORS/CSP-free bridge when a site blocks fetch().
+    function requestBytes(url) {
+        if (typeof fetch === 'function') {
+            return fetch(url, { cache: 'force-cache', credentials: 'omit' }).then(function (response) {
                 if (!response.ok) throw new Error('HTTP ' + response.status + ': ' + url);
                 return response.arrayBuffer();
-            }).then(resolve, reject);
-        });
+            }).catch(function (error) {
+                if (typeof GM_xmlhttpRequest === 'function') return gmRequestBytes(url);
+                throw error;
+            });
+        }
+        return gmRequestBytes(url);
     }
 
     function toArrayBuffer(body) {
@@ -141,16 +154,58 @@
         throw new Error('Dữ liệu tải về không phải nhị phân.');
     }
 
+    var ASSET_CACHE_NAME = 'wblock-viettiny-reader-assets-v1';
+    var persistentCachePromise = null;
+    function openAssetCache() {
+        if (typeof window.caches === 'undefined') return Promise.resolve(null);
+        if (!persistentCachePromise) {
+            persistentCachePromise = window.caches.open(ASSET_CACHE_NAME).catch(function () {
+                persistentCachePromise = null;
+                return null;
+            });
+        }
+        return persistentCachePromise;
+    }
+
+    function readCachedAsset(url) {
+        return openAssetCache().then(function (cache) {
+            if (!cache) return null;
+            return cache.match(url).then(function (response) {
+                return response ? response.arrayBuffer() : null;
+            });
+        }).catch(function () { return null; });
+    }
+
+    function writeCachedAsset(url, buffer) {
+        openAssetCache().then(function (cache) {
+            if (!cache) return;
+            return cache.put(url, new Response(buffer.slice(0), {
+                status: 200,
+                headers: { 'Content-Type': 'application/octet-stream' }
+            }));
+        }).catch(function () { /* Cache is best-effort. */ });
+    }
+
     var assetCache = {};
-    function fetchAsset(rawUrl) {
-        var url = resolveAssetUrl(rawUrl);
+    function getAssetBuffer(url) {
         if (!assetCache[url]) {
-            assetCache[url] = requestBytes(url).then(toArrayBuffer).catch(function (error) {
+            assetCache[url] = readCachedAsset(url).then(function (cached) {
+                if (cached) return cached;
+                return requestBytes(url).then(toArrayBuffer).then(function (buffer) {
+                    writeCachedAsset(url, buffer);
+                    return buffer;
+                });
+            }).catch(function (error) {
                 delete assetCache[url];
                 throw error;
             });
         }
-        return assetCache[url].then(function (buffer) {
+        return assetCache[url];
+    }
+
+    function fetchAsset(rawUrl) {
+        var url = resolveAssetUrl(rawUrl);
+        return getAssetBuffer(url).then(function (buffer) {
             if (url.indexOf('lexicon.txt.gz') >= 0) {
                 var bytes = new Uint8Array(buffer);
                 if (bytes.length > 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
@@ -165,7 +220,7 @@
     var wasmBytesPromise = null;
     function loadWasmBytes() {
         if (!wasmBytesPromise) {
-            wasmBytesPromise = requestBytes(ORT_WASM_URL).then(toArrayBuffer).catch(function (error) {
+            wasmBytesPromise = getAssetBuffer(ORT_WASM_URL).catch(function (error) {
                 wasmBytesPromise = null;
                 throw error;
             });
@@ -173,13 +228,35 @@
         return wasmBytesPromise;
     }
 
+    function essentialAssetUrls() {
+        return [
+            ORT_WASM_URL,
+            resolveAssetUrl(VIRTUAL_BASE + 'viettiny_int8.onnx' + MODEL_VERSION),
+            resolveAssetUrl(VIRTUAL_BASE + 'viettiny_rhythm.onnx' + MODEL_VERSION),
+            resolveAssetUrl(VIRTUAL_BASE + 'vocab.json' + MODEL_VERSION),
+            resolveAssetUrl(VIRTUAL_BASE + 'lexicon.txt.gz'),
+            resolveAssetUrl(VIRTUAL_BASE + 'letters.onnx')
+        ];
+    }
+
+    function hasCachedEngine() {
+        return openAssetCache().then(function (cache) {
+            if (!cache) return false;
+            return Promise.all(essentialAssetUrls().map(function (url) {
+                return cache.match(url).then(function (response) { return !!response; });
+            })).then(function (found) {
+                return found.every(Boolean);
+            });
+        }).catch(function () { return false; });
+    }
+
     function prefetchModelAssets() {
         [
             VIRTUAL_BASE + 'viettiny_int8.onnx' + MODEL_VERSION,
             VIRTUAL_BASE + 'viettiny_rhythm.onnx' + MODEL_VERSION,
             VIRTUAL_BASE + 'vocab.json' + MODEL_VERSION,
-            VIRTUAL_BASE + 'lexicon.txt.gz' + MODEL_VERSION,
-            VIRTUAL_BASE + 'letters.onnx' + MODEL_VERSION
+            VIRTUAL_BASE + 'lexicon.txt.gz',
+            VIRTUAL_BASE + 'letters.onnx'
         ].forEach(function (url) {
             fetchAsset(url).catch(function () { /* Reported by the real load. */ });
         });
@@ -189,7 +266,8 @@
     function loadEngine(onProgress) {
         if (enginePromise) return enginePromise;
         enginePromise = (async function () {
-            if (onProgress) onProgress('Đang tải VietTiny (~13 MB, lần đầu)…');
+            var cached = await hasCachedEngine();
+            if (onProgress) onProgress(cached ? 'Đang nạp giọng đọc đã lưu trên máy…' : 'Đang tải VietTiny (~13 MB, lần đầu)…');
             prefetchModelAssets();
             var ort = createOrt();
             ort.env.wasm.numThreads = 1;

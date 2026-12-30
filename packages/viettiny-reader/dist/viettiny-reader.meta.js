@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         VietTiny Reader
 // @namespace    com.skula.wblock
-// @version      0.2.0
-// @description  Reads news articles aloud with the on-device VietTiny-TTS Vietnamese voice model, with speed control and iOS background playback.
-// @description:vi  Đọc báo bằng giọng nói tiếng Việt VietTiny-TTS chạy ngay trên thiết bị, chỉnh tốc độ và nghe nền trên iOS.
+// @version      0.2.1
+// @description  Reads news articles aloud with the on-device VietTiny-TTS Vietnamese voice model, with speed control, automatic on-device model caching, and iOS background playback.
+// @description:vi  Đọc báo bằng giọng nói tiếng Việt VietTiny-TTS chạy ngay trên thiết bị, tự lưu model vào bộ nhớ máy, chỉnh tốc độ và nghe nền trên iOS.
 // @author       hnhonnguyen
 // @match        http://*/*
 // @match        https://*/*
