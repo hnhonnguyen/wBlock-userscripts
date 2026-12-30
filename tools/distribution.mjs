@@ -33,13 +33,15 @@ function classicOrtBundle(ort) {
 // VietTiny's ESM helper files are flattened into one classic closure. The
 // app's own userscript body supplies fetch() so downloads can use wBlock's
 // CORS-free GM_xmlhttpRequest bridge while keeping the upstream logic intact.
-export function vietTinyReaderDistribution({source, ort, g2p, tts, readability}) {
+export function vietTinyReaderDistribution({source, ort, g2p, tts, readability, fflate}) {
   const header = source.match(/\/\/ ==UserScript==[\s\S]*?\/\/ ==\/UserScript==\n/)[0];
   const app = source.slice(header.length);
   const g2pClassic = g2p.replace(/^export (async )?(function|class|const)/gm, '$1$2');
   const ttsClassic = tts.replace(/^import .*$/gm, '').replace(/^export (async )?(function|class|const)/gm, '$1$2');
   const ortClassic = classicOrtBundle(ort);
-  return `${header}(function () {\n${readability.trimEnd()}\n\n` +
+  const fflateLocal = `var fflate = (function () {\nvar module, exports, define, self = {};\n${fflate.trimEnd()}\nreturn self.fflate;\n})();\n` +
+    `var gunzipSync = fflate.gunzipSync;\n`;
+  return `${header}(function () {\n${readability.trimEnd()}\n\n${fflateLocal}\n` +
     `var createOrt = function () {\n${ortClassic}\n};\n\n` +
     `var createVietTiny = function (fetch) {\n${g2pClassic}\n${ttsClassic}\n` +
     `return { VietTiny: VietTiny, SAMPLE_RATE: SAMPLE_RATE };\n};\n\n` +

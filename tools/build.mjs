@@ -25,14 +25,16 @@ await writeFile(join(root, 'packages/dark-reader/dist/dark-reader.meta.js'), met
 await mkdir(join(root, 'packages/viettiny-reader/dist'), {recursive: true});
 const viettinyDir = join(root, 'packages/viettiny-reader');
 const viettinySource = await readFile(join(viettinyDir, 'src/viettiny-reader.user.js'), 'utf8');
-const [viettinyOrt, viettinyG2p, viettinyTts, viettinyReadability] = await Promise.all([
+const [viettinyOrt, viettinyG2p, viettinyTts, viettinyReadability, viettinyFflate] = await Promise.all([
   readFile(join(viettinyDir, 'vendor/ort.wasm.bundle.min.mjs'), 'utf8'),
   readFile(join(viettinyDir, 'vendor/viettiny-g2p.js'), 'utf8'),
   readFile(join(viettinyDir, 'vendor/viettiny-tts.js'), 'utf8'),
-  readFile(join(viettinyDir, 'vendor/readability.js'), 'utf8')
+  readFile(join(viettinyDir, 'vendor/readability.js'), 'utf8'),
+  readFile(join(viettinyDir, 'vendor/fflate.umd.js'), 'utf8')
 ]);
 await writeFile(join(viettinyDir, 'dist/viettiny-reader.user.js'), vietTinyReaderDistribution({
-  source: viettinySource, ort: viettinyOrt, g2p: viettinyG2p, tts: viettinyTts, readability: viettinyReadability
+  source: viettinySource, ort: viettinyOrt, g2p: viettinyG2p, tts: viettinyTts,
+  readability: viettinyReadability, fflate: viettinyFflate
 }));
 await writeFile(join(viettinyDir, 'dist/viettiny-reader.meta.js'), metadata(viettinySource));
 console.log('Built cleaner, Dark Reader, and VietTiny Reader distributions.');

@@ -19,6 +19,12 @@ The generated userscript bundles these upstream files:
   - Build change: `import.meta.url` is replaced with the fixed CDN URL and the
     final `export { ... }` is rewritten to `return { ... }`, so the WASM bundle
     can run as a classic function without a dynamic `import()` or blob URL.
+- `vendor/fflate.umd.js`
+  - Source: https://www.npmjs.com/package/fflate/v/0.8.2 (`umd/index.js`)
+  - License: MIT (`vendor/LICENSE-MIT-fflate.txt`)
+  - Build change: the UMD wrapper is initialized in a local scope so
+    `gunzipSync` can unpack the G2P lexicon without Safari's cross-world
+    `DecompressionStream` failing on `ArrayBuffer` checks.
 
 The model and G2P files are downloaded at runtime from
 `https://cdn.jsdelivr.net/gh/quzanh1130/VietTiny-TTS@main/` and cached by the

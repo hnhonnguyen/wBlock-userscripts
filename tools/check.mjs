@@ -41,13 +41,14 @@ for (const [slug, version] of specs.slice(0, -1)) {
   let expected;
   if (slug === 'viettiny-reader') {
     const dir = join(root, `packages/${slug}`);
-    const [ort, g2p, tts, readability] = await Promise.all([
+    const [ort, g2p, tts, readability, fflate] = await Promise.all([
       readFile(join(dir, 'vendor/ort.wasm.bundle.min.mjs'), 'utf8'),
       readFile(join(dir, 'vendor/viettiny-g2p.js'), 'utf8'),
       readFile(join(dir, 'vendor/viettiny-tts.js'), 'utf8'),
-      readFile(join(dir, 'vendor/readability.js'), 'utf8')
+      readFile(join(dir, 'vendor/readability.js'), 'utf8'),
+      readFile(join(dir, 'vendor/fflate.umd.js'), 'utf8')
     ]);
-    expected = vietTinyReaderDistribution({source, ort, g2p, tts, readability});
+    expected = vietTinyReaderDistribution({source, ort, g2p, tts, readability, fflate});
   } else {
     expected = cleanerDistribution(slug, source, deArrowSource);
   }

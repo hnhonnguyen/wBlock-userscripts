@@ -145,6 +145,13 @@
             });
         }
         return assetCache[url].then(function (buffer) {
+            if (url.indexOf('lexicon.txt.gz') >= 0) {
+                var bytes = new Uint8Array(buffer);
+                if (bytes.length > 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+                    var unpacked = gunzipSync(bytes);
+                    return new Response(unpacked.buffer, { status: 200 });
+                }
+            }
             return new Response(buffer, { status: 200 });
         });
     }
