@@ -1,7 +1,7 @@
 import {readFile, writeFile, mkdir} from 'node:fs/promises';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {cleanerDistribution, darkReaderDistribution} from './distribution.mjs';
+import {cleanerDistribution, darkReaderDistribution, vietTinyReaderDistribution} from './distribution.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const packages = ['tube-cleaner', 'player-cleaner', 'dearrow'];
@@ -22,4 +22,17 @@ const vendor = await readFile(join(root, 'packages/dark-reader/vendor/darkreader
 const adapter = await readFile(join(root, 'packages/dark-reader/src/adapter.user.js'), 'utf8');
 await writeFile(join(root, 'packages/dark-reader/dist/dark-reader.user.js'), darkReaderDistribution(vendor, adapter));
 await writeFile(join(root, 'packages/dark-reader/dist/dark-reader.meta.js'), metadata(adapter));
-console.log('Built cleaner and Dark Reader distributions.');
+await mkdir(join(root, 'packages/viettiny-reader/dist'), {recursive: true});
+const viettinyDir = join(root, 'packages/viettiny-reader');
+const viettinySource = await readFile(join(viettinyDir, 'src/viettiny-reader.user.js'), 'utf8');
+const [viettinyOrt, viettinyG2p, viettinyTts, viettinyReadability] = await Promise.all([
+  readFile(join(viettinyDir, 'vendor/ort.wasm.bundle.min.mjs'), 'utf8'),
+  readFile(join(viettinyDir, 'vendor/viettiny-g2p.js'), 'utf8'),
+  readFile(join(viettinyDir, 'vendor/viettiny-tts.js'), 'utf8'),
+  readFile(join(viettinyDir, 'vendor/readability.js'), 'utf8')
+]);
+await writeFile(join(viettinyDir, 'dist/viettiny-reader.user.js'), vietTinyReaderDistribution({
+  source: viettinySource, ort: viettinyOrt, g2p: viettinyG2p, tts: viettinyTts, readability: viettinyReadability
+}));
+await writeFile(join(viettinyDir, 'dist/viettiny-reader.meta.js'), metadata(viettinySource));
+console.log('Built cleaner, Dark Reader, and VietTiny Reader distributions.');

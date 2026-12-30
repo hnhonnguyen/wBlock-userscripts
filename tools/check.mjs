@@ -2,16 +2,16 @@ import {readFile, readdir, stat} from 'node:fs/promises';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {execFileSync} from 'node:child_process';
-import {cleanerDistribution, darkReaderDistribution} from './distribution.mjs';
+import {cleanerDistribution, darkReaderDistribution, vietTinyReaderDistribution} from './distribution.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const raw = 'https://raw.githubusercontent.com/0xCUB3/wBlock-userscripts/main';
-// The fork ships its own Tube Cleaner build so features survive updates.
-const rawFor = slug => slug === 'tube-cleaner'
-  ? 'https://raw.githubusercontent.com/hnhonnguyen/wBlock-userscripts/main'
-  : raw;
+const forkRaw = 'https://raw.githubusercontent.com/hnhonnguyen/wBlock-userscripts/main';
+// The fork ships its own Tube Cleaner and VietTiny Reader builds so features survive updates.
+const rawFor = slug => slug === 'tube-cleaner' || slug === 'viettiny-reader' ? forkRaw : raw;
 const specs = [
-  ['tube-cleaner', '0.4.7'], ['player-cleaner', '0.1.57'], ['dearrow', '0.1.5'], ['dark-reader', '4.9.128-wblock.13']
+  ['tube-cleaner', '0.4.7'], ['player-cleaner', '0.1.57'], ['dearrow', '0.1.5'],
+  ['viettiny-reader', '0.1.0'], ['dark-reader', '4.9.128-wblock.13']
 ];
 const fail = message => { throw new Error(message); };
 const metadata = text => {
@@ -38,7 +38,20 @@ for (const [slug, version] of specs.slice(0, -1)) {
   if (a.fields.get('version') !== version || b.fields.get('version') !== version || c.fields.get('version') !== version) fail(`${slug}: version mismatch`);
   const url = `${rawFor(slug)}/packages/${slug}/dist/${slug}`;
   for (const x of [a,b,c]) { if (x.fields.get('downloadURL') !== `${url}.user.js` || x.fields.get('updateURL') !== `${url}.meta.js`) fail(`${slug}: URL mismatch`); }
-  if (dist !== cleanerDistribution(slug, source, deArrowSource)) fail(`${slug}: generated userscript drift`);
+  let expected;
+  if (slug === 'viettiny-reader') {
+    const dir = join(root, `packages/${slug}`);
+    const [ort, g2p, tts, readability] = await Promise.all([
+      readFile(join(dir, 'vendor/ort.wasm.bundle.min.mjs'), 'utf8'),
+      readFile(join(dir, 'vendor/viettiny-g2p.js'), 'utf8'),
+      readFile(join(dir, 'vendor/viettiny-tts.js'), 'utf8'),
+      readFile(join(dir, 'vendor/readability.js'), 'utf8')
+    ]);
+    expected = vietTinyReaderDistribution({source, ort, g2p, tts, readability});
+  } else {
+    expected = cleanerDistribution(slug, source, deArrowSource);
+  }
+  if (dist !== expected) fail(`${slug}: generated userscript drift`);
   if (meta !== `${b.block}\n`) fail(`${slug}: generated metadata drift`);
   all.push(`${b.fields.get('namespace')}\u0000${b.fields.get('name')}`);
   execFileSync(process.execPath, ['--check', join(root, `packages/${slug}/dist/${slug}.user.js`)]);
@@ -57,7 +70,7 @@ if (!dark.startsWith('// ==UserScript==')) fail('dark-reader: metadata is not at
 execFileSync(process.execPath, ['--check', join(root, 'packages/dark-reader/dist/dark-reader.user.js')]);
 all.push(`${b.fields.get('namespace')}\u0000${b.fields.get('name')}`);
 if (new Set(all).size !== all.length) fail('duplicate identities');
-for (const file of ['packages/tube-cleaner/dist/tube-cleaner.user.js','packages/player-cleaner/dist/player-cleaner.user.js','packages/dark-reader/dist/dark-reader.user.js','packages/dearrow/dist/dearrow.user.js']) {
+for (const file of ['packages/tube-cleaner/dist/tube-cleaner.user.js','packages/player-cleaner/dist/player-cleaner.user.js','packages/dark-reader/dist/dark-reader.user.js','packages/dearrow/dist/dearrow.user.js','packages/viettiny-reader/dist/viettiny-reader.user.js']) {
   const built = await readFile(join(root, file), 'utf8');
   if (/fetch\(['"]https?:|import\(['"]https?:/.test(built)) fail(`${file}: executable network match`);
 }
