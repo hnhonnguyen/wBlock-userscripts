@@ -18,7 +18,17 @@ export function darkReaderDistribution(vendor, adapter) {
 const ORT_BUNDLE_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.wasm.bundle.min.mjs';
 
 function classicOrtBundle(ort) {
-  const source = ort.replace(/import\.meta\.url/g, JSON.stringify(ORT_BUNDLE_URL));
+  let source = ort.replace(/import\.meta\.url/g, JSON.stringify(ORT_BUNDLE_URL));
+  // onnxruntime-web 1.31 declares a shared 4 GiB WASM memory maximum.
+  // iOS WebKit reserves the whole maximum up front and throws RangeError:
+  // Out of memory, so cap it and fall back to progressively smaller heaps.
+  // VietTiny's int8 model needs well under 128 MiB of heap.
+  const sharedMemory = 'new WebAssembly.Memory({initial:256,maximum:65536,shared:!0})';
+  if (!source.includes(sharedMemory)) throw new Error('viettiny-reader: ORT shared memory declaration not found');
+  const cappedMemory = '(function(){var m=[8192,4096,2048];for(var i=0;i<m.length;i++){' +
+    'try{return new WebAssembly.Memory({initial:256,maximum:m[i],shared:!0})}catch(e){}}' +
+    'return new WebAssembly.Memory({initial:256,maximum:2048,shared:!0})})()';
+  source = source.replace(sharedMemory, cappedMemory);
   const marker = source.lastIndexOf('export{');
   if (marker < 0) throw new Error('viettiny-reader: ORT export block not found');
   const end = source.indexOf('};', marker);

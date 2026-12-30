@@ -19,6 +19,9 @@ The generated userscript bundles these upstream files:
   - Build change: `import.meta.url` is replaced with the fixed CDN URL and the
     final `export { ... }` is rewritten to `return { ... }`, so the WASM bundle
     can run as a classic function without a dynamic `import()` or blob URL.
+    The shared WASM memory maximum is also capped from 4 GiB to 512/256/128 MiB
+    with a fallback loop because iOS WebKit reserves the full maximum up front
+    and otherwise fails with `RangeError: Out of memory`.
 - `vendor/fflate.umd.js`
   - Source: https://www.npmjs.com/package/fflate/v/0.8.2 (`umd/index.js`)
   - License: MIT (`vendor/LICENSE-MIT-fflate.txt`)
