@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         VietTiny Reader
 // @namespace    com.skula.wblock
-// @version      0.1.1
-// @description  Reads news articles aloud with the on-device VietTiny-TTS Vietnamese voice model.
-// @description:vi  Đọc báo bằng giọng nói tiếng Việt VietTiny-TTS chạy ngay trên thiết bị.
+// @version      0.2.0
+// @description  Reads news articles aloud with the on-device VietTiny-TTS Vietnamese voice model, with speed control and iOS background playback.
+// @description:vi  Đọc báo bằng giọng nói tiếng Việt VietTiny-TTS chạy ngay trên thiết bị, chỉnh tốc độ và nghe nền trên iOS.
 // @author       hnhonnguyen
 // @match        http://*/*
 // @match        https://*/*
@@ -26,12 +26,18 @@
     if (document.getElementById('wblock-viettiny-reader')) return;
 
     var HOST_ID = 'wblock-viettiny-reader';
+    var AUDIO_ID = 'wblock-viettiny-audio';
     var STORAGE_VOICE = 'wblock.viettinyReader.voice';
+    var STORAGE_SPEED = 'wblock.viettinyReader.speed';
     var ASSET_CDN = 'https://cdn.jsdelivr.net/gh/quzanh1130/VietTiny-TTS@main/';
     var ORT_WASM_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort-wasm-simd-threaded.wasm';
     var VIRTUAL_BASE = 'viettiny:///';
     var MODEL_VERSION = '?v=0.6';
     var SAMPLE_RATE = 24000;
+    var IS_IOS = /iP(?:hone|ad|od)/i.test(navigator.platform || '') ||
+        /iP(?:hone|ad|od)/i.test(navigator.userAgent || '') ||
+        (/Mac/i.test(navigator.platform || '') && navigator.maxTouchPoints > 1);
+    var SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 
     var VOICES = [
         ['ngoc_huyen', 'Ngọc Huyền · Nữ · Bắc'],
@@ -219,6 +225,8 @@
         var clone = document.cloneNode(true);
         var clonedHost = clone.getElementById ? clone.getElementById(HOST_ID) : null;
         if (clonedHost) clonedHost.remove();
+        var clonedAudio = clone.getElementById ? clone.getElementById(AUDIO_ID) : null;
+        if (clonedAudio) clonedAudio.remove();
 
         var article = null;
         try {
@@ -303,6 +311,9 @@
         var voiceOptions = VOICES.map(function (voice) {
             return '<option value="' + voice[0] + '">' + voice[1] + '</option>';
         }).join('');
+        var speedOptions = SPEEDS.map(function (speed) {
+            return '<option value="' + speed + '">' + speed + '×</option>';
+        }).join('');
         shadow.innerHTML =
             '<style>' +
             ':host{all:initial}' +
@@ -329,8 +340,10 @@
             '#toggle:disabled{opacity:.55;cursor:default}' +
             '#stop{background:#2a3140;color:#f3f5f8}' +
             '#stop:disabled{opacity:.4}' +
-            '#voice{flex:1;min-width:0;border:1px solid #343d4f;border-radius:10px;padding:9px 8px;' +
+            '#voice,#speed{min-width:0;border:1px solid #343d4f;border-radius:10px;padding:9px 8px;' +
             'background:#1c2230;color:#f3f5f8;font:13px/1.2 inherit}' +
+            '#voice{flex:1}' +
+            '#speed{width:78px;flex:none}' +
             '</style>' +
             '<div id="root">' +
             '<button id="fab" type="button" aria-label="Đọc báo bằng VietTiny">🔊 Đọc báo</button>' +
@@ -343,7 +356,10 @@
             '<button id="toggle" type="button">▶ Đọc</button>' +
             '<button id="stop" type="button" disabled>■ Dừng</button>' +
             '</div>' +
-            '<div class="row"><select id="voice" aria-label="Giọng đọc">' + voiceOptions + '</select></div>' +
+            '<div class="row">' +
+            '<select id="voice" aria-label="Giọng đọc">' + voiceOptions + '</select>' +
+            '<select id="speed" aria-label="Tốc độ đọc">' + speedOptions + '</select>' +
+            '</div>' +
             '</div></div>';
 
         var refs = {
@@ -355,7 +371,8 @@
             status: shadow.getElementById('status'),
             toggle: shadow.getElementById('toggle'),
             stop: shadow.getElementById('stop'),
-            voice: shadow.getElementById('voice')
+            voice: shadow.getElementById('voice'),
+            speed: shadow.getElementById('speed')
         };
         (document.body || document.documentElement).appendChild(host);
         return refs;
@@ -365,11 +382,22 @@
     var state = 'idle';
     var runId = 0;
     var audioContext = null;
+    var audioOutput = null;
+    var audioElement = null;
+    var playbackItems = [];
+    var playbackEnd = 0;
+    var playbackRate = 1;
     var currentArticle = null;
+    var savedAudioSessionType = null;
 
     var savedVoice = String(readStored(STORAGE_VOICE, 'ngoc_huyen') || 'ngoc_huyen');
     var knownVoice = VOICES.some(function (voice) { return voice[0] === savedVoice; });
     ui.voice.value = knownVoice ? savedVoice : 'ngoc_huyen';
+
+    var savedSpeed = Number(readStored(STORAGE_SPEED, 1));
+    if (!SPEEDS.some(function (speed) { return Math.abs(speed - savedSpeed) < 0.001; })) savedSpeed = 1;
+    playbackRate = savedSpeed;
+    ui.speed.value = String(savedSpeed);
 
     function currentVoice() {
         return ui.voice.value || 'ngoc_huyen';
@@ -398,33 +426,197 @@
         }
     }
 
+    function setMediaPlaybackState(value) {
+        if (!('mediaSession' in navigator)) return;
+        try { navigator.mediaSession.playbackState = value; } catch (e) { /* ignore */ }
+    }
+
+    function updateMediaMetadata(article) {
+        if (!('mediaSession' in navigator)) return;
+        try {
+            var MediaMetadataCtor = window.MediaMetadata;
+            if (!MediaMetadataCtor) return;
+            navigator.mediaSession.metadata = new MediaMetadataCtor({
+                title: (article && article.title) || 'Bài viết',
+                artist: 'VietTiny Reader',
+                album: location.hostname || ''
+            });
+        } catch (e) { /* ignore */ }
+    }
+
+    function setupMediaSession() {
+        if (!('mediaSession' in navigator) || !navigator.mediaSession.setActionHandler) return;
+        var handlers = {
+            play: function () {
+                if (state === 'paused') togglePlayback();
+                else if (state === 'idle' || state === 'finished' || state === 'error') startReading();
+            },
+            pause: function () {
+                if (state === 'playing') togglePlayback();
+            },
+            stop: function () {
+                stopPlayback();
+                setStatus('Đã dừng.');
+            }
+        };
+        Object.keys(handlers).forEach(function (action) {
+            try { navigator.mediaSession.setActionHandler(action, handlers[action]); } catch (e) { /* ignore */ }
+        });
+    }
+
+    function activateAudioSession() {
+        try {
+            if (!navigator.audioSession) return;
+            if (savedAudioSessionType === null) savedAudioSessionType = navigator.audioSession.type || 'auto';
+            navigator.audioSession.type = 'playback';
+        } catch (e) { /* ignore */ }
+    }
+
+    function restoreAudioSession() {
+        try {
+            if (!navigator.audioSession || savedAudioSessionType === null) return;
+            navigator.audioSession.type = savedAudioSessionType;
+            savedAudioSessionType = null;
+        } catch (e) { /* ignore */ }
+    }
+
+    function ensureAudioElement() {
+        var existing = document.getElementById(AUDIO_ID);
+        if (existing) {
+            audioElement = existing;
+            return existing;
+        }
+        var element = document.createElement('audio');
+        element.id = AUDIO_ID;
+        element.setAttribute('playsinline', '');
+        element.preload = 'auto';
+        element.style.cssText = 'position:fixed;left:0;bottom:0;width:1px;height:1px;opacity:0;pointer-events:none;z-index:-1;';
+        element.addEventListener('pause', function () {
+            if (state !== 'playing' || audioElement !== element || !element.srcObject) return;
+            setTimeout(function () {
+                if (state === 'playing' && audioElement === element && element.paused) {
+                    try {
+                        var retry = element.play();
+                        if (retry && retry.catch) retry.catch(function () { /* ignore */ });
+                    } catch (e) { /* ignore */ }
+                }
+            }, 120);
+        });
+        (document.body || document.documentElement).appendChild(element);
+        audioElement = element;
+        return element;
+    }
+
     function unlockAudio(context) {
         try {
-            if (context.state === 'suspended') context.resume();
+            if (context.state === 'suspended') {
+                var resumed = context.resume();
+                if (resumed && resumed.catch) resumed.catch(function () { /* ignore */ });
+            }
             var silent = context.createBuffer(1, 1, SAMPLE_RATE);
             var source = context.createBufferSource();
             source.buffer = silent;
-            source.connect(context.destination);
+            source.connect(audioOutput || context.destination);
             source.start(0);
         } catch (e) { /* Web Audio is best-effort until playback. */ }
     }
 
+    function setupAudio() {
+        var context = makeAudioContext();
+        audioContext = context;
+        activateAudioSession();
+        audioOutput = context.createGain();
+        if (IS_IOS) {
+            var streamDestination = context.createMediaStreamDestination();
+            audioOutput.connect(streamDestination);
+            var element = ensureAudioElement();
+            try { element.srcObject = streamDestination.stream; } catch (e) { /* ignore */ }
+            try {
+                var playing = element.play();
+                if (playing && playing.catch) playing.catch(function () {
+                    try { audioOutput.connect(context.destination); } catch (e) { /* ignore */ }
+                });
+            } catch (e) {
+                try { audioOutput.connect(context.destination); } catch (err) { /* ignore */ }
+            }
+        } else {
+            audioOutput.connect(context.destination);
+        }
+        unlockAudio(context);
+        return context;
+    }
+
     function closeAudio() {
-        if (!audioContext) return;
-        try { audioContext.close(); } catch (e) { /* ignore */ }
+        var element = audioElement;
+        audioElement = null;
+        if (element) {
+            try { element.pause(); element.srcObject = null; } catch (e) { /* ignore */ }
+        }
+        if (audioContext) {
+            try { audioContext.onstatechange = null; audioContext.close(); } catch (e) { /* ignore */ }
+        }
         audioContext = null;
+        audioOutput = null;
+        playbackItems = [];
+        playbackEnd = 0;
+        restoreAudioSession();
+    }
+
+    function addSource(context, buffer, startAt, offset, rate) {
+        var source = context.createBufferSource();
+        source.buffer = buffer;
+        source.playbackRate.value = rate;
+        source.connect(audioOutput || context.destination);
+        source.start(startAt, offset || 0);
+        var remaining = Math.max(0, buffer.duration - (offset || 0));
+        var item = {
+            source: source,
+            buffer: buffer,
+            startAt: startAt,
+            endAt: startAt + remaining / rate,
+            rate: rate
+        };
+        playbackItems.push(item);
+        return item;
     }
 
     function scheduleChunk(context, audio, earliest) {
         var buffer = context.createBuffer(1, audio.length, SAMPLE_RATE);
         if (buffer.copyToChannel) buffer.copyToChannel(audio, 0);
         else buffer.getChannelData(0).set(audio);
-        var source = context.createBufferSource();
-        source.buffer = buffer;
-        source.connect(context.destination);
-        var startAt = Math.max(earliest, context.currentTime + 0.04);
-        source.start(startAt);
-        return startAt + buffer.duration;
+        var now = context.currentTime;
+        var startAt = Math.max(earliest, now + 0.04);
+        var item = addSource(context, buffer, startAt, 0, playbackRate);
+        if (playbackItems.length > 96) {
+            playbackItems = playbackItems.filter(function (entry) { return entry.endAt > now - 0.3; });
+        }
+        return item.endAt;
+    }
+
+    function applyPlaybackRate(nextRate) {
+        playbackRate = nextRate;
+        if (!audioContext || !playbackItems.length || (state !== 'playing' && state !== 'paused')) return;
+        var context = audioContext;
+        var now = context.currentTime;
+        var replay = [];
+        var items = playbackItems.slice().sort(function (a, b) { return a.startAt - b.startAt; });
+        playbackItems = [];
+        for (var i = 0; i < items.length; i++) {
+            var item = items[i];
+            if (item.endAt <= now) continue;
+            var elapsed = Math.max(0, now - item.startAt);
+            var offset = elapsed * item.rate;
+            if (offset < item.buffer.duration) replay.push({ buffer: item.buffer, offset: offset });
+            try { item.source.stop(); } catch (e) { /* already stopped */ }
+            try { item.source.disconnect(); } catch (e) { /* ignore */ }
+        }
+        var at = now + 0.05;
+        for (var j = 0; j < replay.length; j++) {
+            var part = replay[j];
+            var entry = addSource(context, part.buffer, at, part.offset, nextRate);
+            at = entry.endAt;
+        }
+        playbackEnd = at;
     }
 
     async function waitWhilePaused(id) {
@@ -434,9 +626,19 @@
     async function playChunks(engine, chunks, id) {
         var context = audioContext;
         state = 'playing';
+        setMediaPlaybackState('playing');
         setToggle('⏸ Tạm dừng', false);
         ui.stop.disabled = false;
-        var scheduleAt = 0;
+        playbackItems = [];
+        playbackEnd = 0;
+
+        context.onstatechange = function () {
+            if (id !== runId || state !== 'playing' || context.state === 'running') return;
+            try {
+                var resumed = context.resume();
+                if (resumed && resumed.catch) resumed.catch(function () { /* ignore */ });
+            } catch (e) { /* ignore */ }
+        };
 
         for (var i = 0; i < chunks.length; i++) {
             if (id !== runId) return;
@@ -450,27 +652,31 @@
                 await waitWhilePaused(id);
                 if (id !== runId) return;
                 if (!audio || !audio.length) continue;
-                scheduleAt = scheduleChunk(context, audio, scheduleAt);
-                while (id === runId && scheduleAt - context.currentTime > 3.2) {
+                playbackEnd = scheduleChunk(context, audio, playbackEnd);
+                while (id === runId && playbackEnd - context.currentTime > 4.0) {
                     await sleep(120);
                     await waitWhilePaused(id);
                 }
             }
         }
 
-        while (id === runId && context.currentTime < scheduleAt - 0.04) {
+        while (id === runId && context.currentTime < playbackEnd - 0.04) {
             await sleep(150);
         }
         if (id !== runId) return;
         state = 'finished';
+        setMediaPlaybackState('none');
         setStatus('Đã đọc xong bài viết.');
         setToggle('▶ Đọc lại', false);
         ui.stop.disabled = true;
+        closeAudio();
     }
 
     function failPlayback(id, error) {
         if (id !== runId) return;
         state = 'error';
+        setMediaPlaybackState('none');
+        closeAudio();
         setStatus('Lỗi: ' + (error && error.message ? error.message : String(error)));
         setToggle('▶ Thử lại', false);
         ui.stop.disabled = true;
@@ -478,26 +684,20 @@
 
     function stopPlayback() {
         runId++;
-        closeAudio();
         state = 'idle';
+        setMediaPlaybackState('none');
+        closeAudio();
         setToggle('▶ Đọc', false);
         ui.stop.disabled = true;
     }
 
     function startReading() {
         var id = ++runId;
-        closeAudio();
         state = 'loading';
+        setMediaPlaybackState('none');
+        closeAudio();
         setToggle('⏳ Đang tải…', true);
         ui.stop.disabled = false;
-
-        try {
-            audioContext = makeAudioContext();
-            unlockAudio(audioContext);
-        } catch (e) {
-            failPlayback(id, e);
-            return;
-        }
 
         var article;
         try {
@@ -519,6 +719,14 @@
             return;
         }
 
+        try {
+            setupAudio();
+        } catch (e) {
+            failPlayback(id, e);
+            return;
+        }
+        updateMediaMetadata(article);
+
         setStatus('Đã tìm thấy ' + chunks.length + ' đoạn. ' + (article.title ? article.title : ''));
         loadEngine(function (message) {
             if (id === runId) setStatus(message);
@@ -533,6 +741,7 @@
     function togglePlayback() {
         if (state === 'playing') {
             state = 'paused';
+            setMediaPlaybackState('paused');
             try { audioContext.suspend(); } catch (e) { /* ignore */ }
             setToggle('▶ Tiếp tục', false);
             setStatus('Đã tạm dừng.');
@@ -540,7 +749,14 @@
         }
         if (state === 'paused') {
             state = 'playing';
+            setMediaPlaybackState('playing');
             try { audioContext.resume(); } catch (e) { /* ignore */ }
+            if (audioElement && audioElement.paused) {
+                try {
+                    var retry = audioElement.play();
+                    if (retry && retry.catch) retry.catch(function () { /* ignore */ });
+                } catch (e) { /* ignore */ }
+            }
             setToggle('⏸ Tạm dừng', false);
             setStatus('Đang đọc tiếp…');
             return;
@@ -573,6 +789,22 @@
     ui.voice.addEventListener('change', function () {
         writeStored(STORAGE_VOICE, currentVoice());
     });
+
+    ui.speed.addEventListener('change', function () {
+        var nextRate = Number(ui.speed.value) || 1;
+        applyPlaybackRate(nextRate);
+        writeStored(STORAGE_SPEED, nextRate);
+    });
+
+    document.addEventListener('visibilitychange', function () {
+        if (state !== 'playing' || !audioContext || audioContext.state === 'running') return;
+        try {
+            var resumed = audioContext.resume();
+            if (resumed && resumed.catch) resumed.catch(function () { /* ignore */ });
+        } catch (e) { /* ignore */ }
+    });
+
+    setupMediaSession();
 
     if (window.__wblockVietTinyReaderDebug) {
         window.__wblockVietTinyReaderDebugObject = {

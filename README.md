@@ -27,7 +27,7 @@ Install this fork from:
 - `packages/player-cleaner`: native controls for custom web players.
 - `packages/dearrow` replaces YouTube titles and thumbnails with community suggestions.
 - `packages/dark-reader`: Dark Reader's MIT-licensed API engine for wBlock, without the full site-fix database.
-- `packages/viettiny-reader`: reads news articles aloud on-device with the VietTiny-TTS Vietnamese voice model. Tap **🔊 Đọc báo** on an article, pick a voice, and play/pause from the floating panel.
+- `packages/viettiny-reader`: reads news articles aloud on-device with the VietTiny-TTS Vietnamese voice model. Tap **🔊 Đọc báo** on an article, pick a voice and speed, and play/pause from the floating panel or the iOS lock screen; playback keeps going in the background.
 
 Each package has editable `src/`, tracked generated `dist/`, and stable install metadata. Install from:
 
